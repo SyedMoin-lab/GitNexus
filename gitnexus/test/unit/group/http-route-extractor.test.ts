@@ -4902,6 +4902,76 @@ function fetchRemote() {
     });
   });
 
+  describe('double-quoted PHP URLs', () => {
+    const consumerIds = async (body: string) => {
+      const dir = path.join(tmpDir, 'php-double-quoted');
+      fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'app/Client.php'), `<?php\n${body}\n`);
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      return contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId);
+    };
+
+    it.each([
+      ['a facade call', 'Http::get("/api/users");', 'http::GET::/api/users'],
+      ['a Guzzle call', '$client->post("/api/orders");', 'http::POST::/api/orders'],
+      [
+        'file_get_contents',
+        'file_get_contents("https://example.test/api/items");',
+        'http::GET::/api/items',
+      ],
+      ['a Request object', '$r = new Request("PUT", "/api/users");', 'http::PUT::/api/users'],
+      [
+        'a local path variable',
+        '$path = "/api/users"; $r = new Request("PUT", $host . $path);',
+        'http::PUT::/api/users',
+      ],
+    ])('reads the plain URL of %s', async (_shape, body, id) => {
+      expect(await consumerIds(body)).toEqual([id]);
+    });
+
+    it.each([
+      ['Http::get("/api/users/{$id}");', 'http::GET::/api/users/{param}'],
+      ['Http::get("/api/users/$id/posts");', 'http::GET::/api/users/{param}/posts'],
+      ['Http::get("/api/users/{$this->user->id}");', 'http::GET::/api/users/{param}'],
+      ['Http::get("/api/users/{$ids[0]}?page={$page}");', 'http::GET::/api/users/{param}'],
+      ['$client->delete("/api/orders/{$order->id}");', 'http::DELETE::/api/orders/{param}'],
+      ['Http::get("https://{$host}/api/users");', 'http::GET::/api/users'],
+      ['Http::get("{$this->base}/api/users/{$id}");', 'http::GET::/api/users/{param}'],
+    ])('reads %s with its variables as parameters', async (body, id) => {
+      expect(await consumerIds(body)).toEqual([id]);
+    });
+
+    it.each([
+      // nothing after the variable pins a route
+      'Http::get("{$url}");',
+      'Http::get("{$base}/{$path}");',
+      'Http::get("{$base}users");',
+      // `->get()` on any object: a leading variable may be a cache key or a folder
+      '$cache->get("{$prefix}/users");',
+      // a local file, not a URL
+      'file_get_contents("{$dir}/data.json");',
+      'file_get_contents("/tmp/{$name}.json");',
+    ])('does not read %s as a request', async (body) => {
+      expect(await consumerIds(body)).toEqual([]);
+    });
+
+    it('reads the plain path of a Laravel route and skips an interpolated one', async () => {
+      const dir = path.join(tmpDir, 'php-double-quoted-routes');
+      fs.mkdirSync(path.join(dir, 'routes'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'routes/api.php'),
+        `<?php
+Route::get("/api/orders", [OrderController::class, 'index']);
+Route::get("/api/{$version}/users", [UserController::class, 'index']);
+`,
+      );
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      expect(contracts.map((c) => [c.role, c.contractId])).toEqual([
+        ['provider', 'http::GET::/api/orders'],
+      ]);
+    });
+  });
+
   describe('provider extraction — FastAPI', () => {
     it('extracts FastAPI @app.get decorator patterns', async () => {
       const dir = path.join(tmpDir, 'fastapi');

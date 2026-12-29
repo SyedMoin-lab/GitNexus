@@ -8,6 +8,7 @@ import {
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
 import type { HttpDetection, HttpLanguagePlugin } from './types.js';
+import { readPhpString } from '../../../ingestion/route-extractors/laravel.js';
 
 /**
  * PHP HTTP plugin.
@@ -15,7 +16,8 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * Providers:
  *   - Laravel `Route::get/post/...`
  *
- * Consumers (string-literal URLs only, unless noted):
+ * Consumers (string URLs only, unless noted; a variable inside a double-quoted
+ * URL is read as a path parameter):
  *   - Laravel HTTP client: `Http::get/post/put/delete/patch($url)`
  *   - Guzzle / generic object method: `$client->get/post/...($url)`
  *   - `file_get_contents($url)`
@@ -28,7 +30,7 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * files (see `core/tree-sitter/parser-loader.ts`), and we do the same
  * here so Laravel route files are parsed with the right grammar dialect.
  *
- * Scope notes: consumer patterns match string literals only, with one
+ * Scope notes: consumer patterns match string nodes only, with one
  * narrow exception (above). URLs built via `sprintf`, config lookup
  * (`config('services.foo.base').'/path'`), or a variable resolved from
  * outside its own function/method body are intentionally left for a
@@ -54,7 +56,7 @@ const LARAVEL_ROUTE_SPEC: PatternSpec<Record<string, never>> = {
       scope: (name) @scope (#eq? @scope "Route")
       name: (name) @method (#match? @method "^(get|post|put|delete|patch)$")
       arguments: (arguments
-        . (argument (string) @path)
+        . (argument [(string) (encapsed_string)] @path)
         (argument [(anonymous_function) (arrow_function)] @closure)?))
   `,
 };
@@ -65,7 +67,7 @@ const HTTP_FACADE_SPEC: PatternSpec<Record<string, never>> = {
     (scoped_call_expression
       scope: (name) @scope (#eq? @scope "Http")
       name: (name) @method (#match? @method "^(get|post|put|delete|patch)$")
-      arguments: (arguments . (argument (string) @path)))
+      arguments: (arguments . (argument [(string) (encapsed_string)] @path)))
   `,
 };
 
@@ -74,7 +76,7 @@ const GUZZLE_MEMBER_SPEC: PatternSpec<Record<string, never>> = {
   query: `
     (member_call_expression
       name: (name) @method (#match? @method "^(get|post|put|delete|patch)$")
-      arguments: (arguments . (argument (string) @path)))
+      arguments: (arguments . (argument [(string) (encapsed_string)] @path)))
   `,
 };
 
@@ -83,7 +85,7 @@ const FILE_GET_CONTENTS_SPEC: PatternSpec<Record<string, never>> = {
   query: `
     (function_call_expression
       function: (name) @fn (#eq? @fn "file_get_contents")
-      arguments: (arguments . (argument (string) @path)))
+      arguments: (arguments . (argument [(string) (encapsed_string)] @path)))
   `,
 };
 
@@ -147,6 +149,27 @@ function phpStringText(node: import('tree-sitter').SyntaxNode): string | null {
   return direct;
 }
 
+function isPhpString(node: import('tree-sitter').SyntaxNode): boolean {
+  return node.type === 'string' || node.type === 'encapsed_string';
+}
+
+/**
+ * The URL a string node spells. The grammar reads every double-quoted string as an
+ * `encapsed_string`, with or without variables in it. Each variable becomes the
+ * `${param}` that the shared consumer normalizer reads as a path parameter.
+ */
+function phpUrlText(node: import('tree-sitter').SyntaxNode): string | null {
+  if (node.type !== 'encapsed_string') return phpStringText(node);
+  return (
+    readPhpString(node) ??
+    node.namedChildren
+      .map((c) =>
+        c.type === 'string_content' || c.type === 'escape_sequence' ? c.text : '${param}',
+      )
+      .join('')
+  );
+}
+
 /**
  * HTTP client helpers (`Http::`, Guzzle) are almost always called with
  * a path relative to a configured base URL, or a full URL. File paths
@@ -154,6 +177,11 @@ function phpStringText(node: import('tree-sitter').SyntaxNode): string | null {
  */
 function isHttpClientPath(path: string): boolean {
   return path.startsWith('/') || path.startsWith('http://') || path.startsWith('https://');
+}
+
+/** `"{$base}/api/users"`: a base URL in a variable, then a segment that pins a route. */
+function hasVariableBase(path: string): boolean {
+  return /^\$\{param\}\/\w/.test(path);
 }
 
 /**
@@ -312,7 +340,7 @@ function resolveLocalStringLiteral(varNode: import('tree-sitter').SyntaxNode): s
             // older literal further back is shadowed by this one even when
             // this one isn't itself a resolvable string (`$v = f();`).
             const rhs = inner.childForFieldName('right');
-            return rhs && rhs.type === 'string' ? phpStringText(rhs) : null;
+            return rhs && isPhpString(rhs) ? phpUrlText(rhs) : null;
           }
         }
       } else if (containsAssignmentTo(sibling, target)) {
@@ -366,7 +394,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       const methodNode = match.captures.method;
       const pathNode = match.captures.path;
       if (!methodNode || !pathNode) continue;
-      const path = phpStringText(pathNode);
+      const path = readPhpString(pathNode);
       if (path === null) continue;
       // A closure handler (`Route::get('/x', function(){…})` / `fn() => …`) has
       // no name → emit `name: null` + the registration line so it resolves to
@@ -392,8 +420,8 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       const methodNode = match.captures.method;
       const pathNode = match.captures.path;
       if (!methodNode || !pathNode) continue;
-      const path = phpStringText(pathNode);
-      if (path === null || !isHttpClientPath(path)) continue;
+      const path = phpUrlText(pathNode);
+      if (path === null || !(isHttpClientPath(path) || hasVariableBase(path))) continue;
       out.push({
         role: 'consumer',
         framework: 'laravel-http',
@@ -409,7 +437,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       const methodNode = match.captures.method;
       const pathNode = match.captures.path;
       if (!methodNode || !pathNode) continue;
-      const path = phpStringText(pathNode);
+      const path = phpUrlText(pathNode);
       if (path === null || !isHttpClientPath(path)) continue;
       out.push({
         role: 'consumer',
@@ -425,7 +453,7 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
     for (const match of runCompiledPatterns(PHP_PATTERNS.fileGetContents, tree)) {
       const pathNode = match.captures.path;
       if (!pathNode) continue;
-      const path = phpStringText(pathNode);
+      const path = phpUrlText(pathNode);
       if (path === null || !isHttpUrlLiteral(path)) continue;
       out.push({
         role: 'consumer',
@@ -455,13 +483,13 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       // concatenation chain (see `lastConcatVariable`) resolved to a
       // locally-assigned literal.
       let path: string | null = null;
-      if (pathArg.type === 'string') {
-        path = phpStringText(pathArg);
+      if (isPhpString(pathArg)) {
+        path = phpUrlText(pathArg);
       } else {
         const lastVar = lastConcatVariable(pathArg);
         path = lastVar ? resolveLocalStringLiteral(lastVar) : null;
       }
-      if (path === null || !isHttpClientPath(path)) continue;
+      if (path === null || !(isHttpClientPath(path) || hasVariableBase(path))) continue;
 
       // The HTTP verb is a literal, a local variable resolved the same way
       // as the path (see `resolveLocalStringLiteral` above), or — commonly
@@ -472,8 +500,8 @@ export const PHP_HTTP_PLUGIN: HttpLanguagePlugin = {
       // convention for a contract whose verb isn't pinned (see manifest
       // links, `http::*::`).
       let method: string | null = null;
-      if (methodArg.type === 'string') {
-        method = phpStringText(methodArg);
+      if (isPhpString(methodArg)) {
+        method = readPhpString(methodArg);
       } else if (methodArg.type === 'variable_name') {
         method = resolveLocalStringLiteral(methodArg);
       }
