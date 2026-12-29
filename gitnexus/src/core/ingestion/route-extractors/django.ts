@@ -118,13 +118,13 @@ function collectUrlpatternContainers(node: SyntaxNode, out: SyntaxNode[]): void 
   }
 }
 
-function findUrlpatternsLists(rootNode: SyntaxNode): SyntaxNode[] {
+function findUrlpatternsLists(rootNode: SyntaxNode, listName = 'urlpatterns'): SyntaxNode[] {
   const assignmentNodes: SyntaxNode[] = [];
   _collectAssignments(rootNode, assignmentNodes);
   const lists: SyntaxNode[] = [];
   for (const node of assignmentNodes) {
     const left = node.childForFieldName?.('left') ?? node.children?.[0] ?? null;
-    if (left?.type === 'identifier' && left.text === 'urlpatterns') {
+    if (left?.type === 'identifier' && left.text === listName) {
       const right = node.childForFieldName?.('right') ?? node.children?.[2] ?? null;
       if (!right) continue;
       const before = lists.length;
@@ -132,7 +132,7 @@ function findUrlpatternsLists(rootNode: SyntaxNode): SyntaxNode[] {
       if (lists.length === before && (right.type === 'attribute' || right.type === 'identifier')) {
         // Dynamically-built urlpatterns (e.g. DRF `router.urls`) can't be
         // resolved statically — surface it so the silent-zero case is visible.
-        logger.debug(`Django: skipping non-static urlpatterns (${right.type}: ${right.text})`);
+        logger.debug(`Django: skipping non-static ${listName} (${right.type}: ${right.text})`);
       }
     }
   }
@@ -206,6 +206,24 @@ function getIncludeModulePath(callNode: SyntaxNode): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Pattern lists written in the same file as the `include()` that mounts them:
+ * `include([...])`, `include(extra_patterns)`, and either one paired with an app
+ * name, `include((extra_patterns, 'app'))`. An imported name yields nothing.
+ */
+function findIncludedPatternLists(includeCall: SyntaxNode): SyntaxNode[] {
+  const isArgument = (n: SyntaxNode) => n.type !== 'comment' && n.type !== 'keyword_argument';
+  let patterns = includeCall.childForFieldName?.('arguments')?.namedChildren.find(isArgument);
+  if (patterns?.type === 'tuple') patterns = patterns.namedChildren.find(isArgument);
+  if (!patterns) return [];
+  if (patterns.type === 'identifier') {
+    return findUrlpatternsLists(includeCall.tree.rootNode, patterns.text);
+  }
+  const lists: SyntaxNode[] = [];
+  collectUrlpatternContainers(patterns, lists);
+  return lists;
 }
 
 function makePrefix(parentPrefix: string | null, childPrefix: string | null): string | null {
@@ -393,8 +411,22 @@ export function extractDjangoRoutes(
           for (const child of argsNode.children ?? []) {
             if (child.type === 'call' && getCallFuncName(child) === DJANGO_INCLUDE_FUNCTION) {
               hasIncludeChild = true;
+              if (depth >= MAX_INCLUDE_DEPTH) continue;
+              const patternLists = findIncludedPatternLists(child);
+              if (patternLists.length > 0) {
+                const prefix = makePrefix(routeCtx.prefix, extractStringArg(argsNode));
+                for (const patternList of patternLists) {
+                  walkStack.push({
+                    node: patternList,
+                    routeCtx: { prefix },
+                    currentFilePath,
+                    depth: depth + 1,
+                  });
+                }
+                continue;
+              }
               const modulePath = getIncludeModulePath(child);
-              if (modulePath && readFile && depth < MAX_INCLUDE_DEPTH) {
+              if (modulePath && readFile) {
                 const resolved = resolveIncludedFile(
                   modulePath,
                   currentFilePath,

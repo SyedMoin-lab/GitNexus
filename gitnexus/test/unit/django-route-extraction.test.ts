@@ -355,6 +355,105 @@ urlpatterns = [
     expect(prefixedRoutes.some((r) => r.filePath === 'account/urls.py')).toBe(true);
   });
 
+  it('extracts the patterns written inside include([...])', () => {
+    const routes = extract(`
+from django.urls import path, include
+from . import views
+
+urlpatterns = [
+    path('health/', views.health),
+    path('<slug:page>/', include([
+        path('history/', views.history),
+        path('edit/', views.edit, name='edit'),
+    ])),
+]
+`);
+    expect(routes.map((r) => [r.prefix, r.routePath, r.controllerName])).toEqual([
+      [null, 'health/', 'views.health'],
+      ['<slug:page>/', 'history/', 'views.history'],
+      ['<slug:page>/', 'edit/', 'views.edit'],
+    ]);
+  });
+
+  it('extracts the patterns of a list variable passed to include()', () => {
+    const routes = extract(`
+from django.urls import path, include
+from . import views
+
+extra_patterns = [
+    path('reports/', views.report),
+]
+extra_patterns += [path('charge/', views.charge)]
+
+urlpatterns = [
+    path('credit/', include(extra_patterns)),
+    path('debit/', include(extra_patterns)),
+]
+`);
+    expect(routes.map((r) => [r.prefix, r.routePath]).sort()).toEqual([
+      ['credit/', 'charge/'],
+      ['credit/', 'reports/'],
+      ['debit/', 'charge/'],
+      ['debit/', 'reports/'],
+    ]);
+  });
+
+  it('extracts an inline pattern list given with an app name', () => {
+    const routes = extract(`
+from django.urls import path, include
+from . import views
+
+polls_patterns = ([path('latest/', views.latest), path('<int:pk>/', views.detail)], 'polls')
+users_patterns = [path('me/', views.me)]
+
+urlpatterns = [
+    path('polls/', include(polls_patterns)),
+    path('users/', include((users_patterns, 'users'), namespace='users')),
+    path('tags/', include(([path('all/', views.tags)], 'tags'))),
+]
+`);
+    expect(routes.map((r) => [r.prefix, r.routePath])).toEqual([
+      ['polls/', 'latest/'],
+      ['polls/', '<int:pk>/'],
+      ['users/', 'me/'],
+      ['tags/', 'all/'],
+    ]);
+  });
+
+  it('follows a module included from an inline pattern list', () => {
+    const routes = extract(
+      `
+from django.urls import path, include
+
+urlpatterns = [
+    path('api/', include([path('orders/', include('orders.urls'))])),
+]
+`,
+      'urls.py',
+      (path) =>
+        path === 'orders/urls.py' ? "urlpatterns = [path('open/', views.open_orders)]\n" : null,
+    );
+    expect(routes.map((r) => [r.filePath, r.prefix, r.routePath])).toEqual([
+      ['orders/urls.py', 'api/orders/', 'open/'],
+    ]);
+  });
+
+  it('skips an included name that is not a pattern list in the same file', () => {
+    const routes = extract(`
+from django.urls import path, include
+from .other import imported_patterns
+
+router = DefaultRouter()
+
+urlpatterns = [
+    path('a/', include(router.urls)),
+    path('b/', include(imported_patterns)),
+    path('c/', views.c),
+]
+`);
+    expect(routes.map((r) => r.routePath)).toEqual(['c/']);
+  });
+
   it('does not crash on empty urlpatterns', () => {
     const routes = extract(`
 from django.urls import path
